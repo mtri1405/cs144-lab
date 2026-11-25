@@ -260,71 +260,98 @@ static int _seq_before(uint32_t a, uint32_t b)
   return (int32_t)(a - b) < 0;
 }
 
-/* Buffer only uncovered bytes, clipped to [ackno, ackno + recv_window). */
-static void _handle_data(ctcp_state_t *state, ctcp_segment_t *segment, size_t data_len)
+/* Sao chép khoảng [start, end) vào queue ngay trước next, hoặc nối cuối nếu next là NULL. */
+static bool _buffer_gap(linked_list_t *queue, ll_node_t *next,
+                        const ctcp_segment_t *segment, uint32_t start, uint32_t end)
 {
-  uint32_t start = segment->seqno;
-  size_t offset = 0;
-  if (state->fin_received)
-    return;
-  if (_seq_before(start, state->ackno)) {
-    uint32_t old = state->ackno - start;
-    if (old >= data_len)
-      return;
-    offset = old;
-    start = state->ackno;
+  size_t length = end - start;
+  recv_segment_t *entry = calloc(1, sizeof(*entry));
+  if (!entry)
+    return false;
+
+  entry->len = SEGMENT_HDR_SIZE + length;
+  entry->segment = calloc(1, entry->len);
+  if (!entry->segment) {
+    free(entry);
+    return false;
   }
-  uint32_t distance = start - state->ackno;
-  if (distance >= state->cfg->recv_window)
-    return;
-  size_t length = data_len - offset;
-  size_t available = state->cfg->recv_window - distance;
-  if (length > available)
-    length = available;
-  uint32_t end = start + length;
-  ll_node_t *curr = ll_front(state->recv_queue);
-  while (_seq_before(start, end)) {
-    while (curr && !_seq_before(start, ((recv_segment_t *)curr->object)->end_seq))
-      curr = curr->next;
-    uint32_t gap_end = end;
-    if (curr) {
-      recv_segment_t *stored = curr->object;
-      if (!_seq_before(start, stored->start_seq)) {
-        start = stored->end_seq;
-        continue;
-      }
-      if (_seq_before(stored->start_seq, gap_end))
-        gap_end = stored->start_seq;
-    }
-    size_t chunk = gap_end - start;
-    recv_segment_t *entry = calloc(1, sizeof(*entry));
-    if (!entry)
-      return;
-    entry->segment = calloc(1, SEGMENT_HDR_SIZE + chunk);
-    if (!entry->segment) {
-      free(entry);
-      return;
-    }
-    entry->start_seq = start;
-    entry->end_seq = gap_end;
-    entry->len = SEGMENT_HDR_SIZE + chunk;
-    memcpy(entry->segment->data, segment->data + (uint32_t)(start - segment->seqno), chunk);
-    ll_node_t *node = !curr ? ll_add(state->recv_queue, entry) :
-      (!curr->prev ? ll_add_front(state->recv_queue, entry) :
-       ll_add_after(state->recv_queue, curr->prev, entry));
-    if (!node) {
-      free(entry->segment);
-      free(entry);
-      return;
-    }
-    start = gap_end;
+
+  entry->start_seq = start;
+  entry->end_seq = end;
+  uint32_t offset = start - segment->seqno;
+  memcpy(entry->segment->data, segment->data + offset, length);
+
+  ll_node_t *added;
+  if (!next)
+    added = ll_add(queue, entry);
+  else if (!next->prev)
+    added = ll_add_front(queue, entry);
+  else
+    added = ll_add_after(queue, next->prev, entry);
+
+  if (!added) {
+    free(entry->segment);
+    free(entry);
+    return false;
   }
+  return true;
 }
 
-/* A FIN may arrive before the data that precedes it. */
+/* Giới hạn payload trong cửa sổ nhận, rồi lưu các khoảng còn thiếu theo thứ tự. */
+static void _handle_data(ctcp_state_t *state, ctcp_segment_t *segment, size_t data_len)
+{
+  if (state->fin_received)
+    return;
+
+  // Khi dữ liệu đến nhưng không đủ sẽ bị xử lý 1 phần trước, 
+  // phần còn lại sẽ xử lý ở gói tin gửi lần 2
+  uint32_t start = segment->seqno;
+  if (_seq_before(start, state->ackno)) {
+    uint32_t acknowledged = state->ackno - start;
+    if (acknowledged >= data_len)
+      return;
+    start = state->ackno;
+    data_len -= acknowledged;
+  }
+
+  // Kiểm tra xem gói tin có bị ngoài kích thước cửa sổ nhận không
+  uint32_t distance = start - state->ackno;
+  if (distance >= state->cfg->recv_window || data_len == 0)
+    return;
+  
+  // Tính kích thước cửa sổ còn trống
+  size_t available = state->cfg->recv_window - distance;
+  uint32_t end = start + (data_len < available ? data_len : available);
+
+  linked_list_t *queue = state->recv_queue;
+  ll_node_t *node = ll_front(queue);
+  for (; node; node = node->next) {
+    recv_segment_t *stored = node->object;
+    if (!_seq_before(start, stored->end_seq))
+      continue;  // Entry nằm trước gói tin
+    if (!_seq_before(stored->start_seq, end))
+      break;     // Các entry còn lại đều nằm sau gói tin
+
+    // Có giao nhau: lưu khoảng trống trước entry, rồi bỏ qua các byte đã có.
+    if (_seq_before(start, stored->start_seq)) {
+      if (!_buffer_gap(queue, node, segment, start, stored->start_seq))
+        return;
+    }
+    if (!_seq_before(stored->end_seq, end))
+      return;    // Entry này đã phủ tới cuối payload.
+    start = stored->end_seq;
+  }
+
+  // Phần đuôi [start, end) còn thiếu nằm trước node, hoặc ở cuối queue.
+  _buffer_gap(queue, node, segment, start, end);
+}
+
+/* Ghi nhớ vị trí FIN để báo EOF khi mọi byte trước FIN đã được giao theo thứ tự. */
 static void _handle_fin(ctcp_state_t *state, ctcp_segment_t *segment)
 {
+  // FIN đứng ngay sau byte payload cuối cùng; FIN thuần có fin_seq bằng seqno.
   uint32_t fin_seq = segment->seqno + segment->len - SEGMENT_HDR_SIZE;
+  // Chỉ ghi nhận FIN khi chưa xử lý EOF, fin_seq từ ackno trở đi và còn nằm trước mép phải.
   if (!state->fin_received && !_seq_before(fin_seq, state->ackno) &&
       fin_seq - state->ackno < state->cfg->recv_window) {
     state->fin_pending = true;
@@ -432,10 +459,11 @@ void ctcp_receive(ctcp_state_t *state, ctcp_segment_t *segment, size_t len)
   _segment_ntoh(segment);
   size_t data_len = segment->len - SEGMENT_HDR_SIZE;
 
-  /* 1. Xử lý ACK cho segment đang chờ */
+  /* 1. Kiểm tra xem segment ACK có thuộc phạm vi đang chờ không */
   if ((segment->flags & ACK) &&
       (uint32_t)(segment->ackno - state->send_base) <=
       (uint32_t)(state->seqno - state->send_base)) {
+    // Nếu có cập nhật lại kích thước cửa sổ và xử lý gói tin ACK
     state->peer_window = segment->window;
     _process_ack(state, segment->ackno);
   }
@@ -449,6 +477,8 @@ void ctcp_receive(ctcp_state_t *state, ctcp_segment_t *segment, size_t len)
   if (data_len > 0 || (segment->flags & FIN)) {
     uint32_t old_ack = state->ackno;
     ctcp_output(state);
+    
+    // Nhắc lại với phía gửi dữ liệu chưa được xử lý
     if (state->ackno == old_ack)
       _send_ack(state);
   }
@@ -470,21 +500,33 @@ void ctcp_output(ctcp_state_t *state)
 {
   uint32_t old_ack = state->ackno;
   ll_node_t *node;
+  // Lấy Node đầu từ trong recv_queue
   while ((node = ll_front(state->recv_queue)) != NULL) {
     recv_segment_t *entry = node->object;
+
+    // Kiểm tra xem có đúng segment đang chờ không
     if (entry->start_seq != state->ackno)
       break;
+    
+    // Kiểm tra kích thước trống của ứng dụng
     size_t space = conn_bufspace(state->conn);
     if (space == 0)
       break;
+    
+    // Kiểm tra và in dữ liệu phù hợp với cửa sổ trống
     size_t remain = entry->end_seq - entry->start_seq;
     size_t length = remain < space ? remain : space;
     size_t offset = entry->len - SEGMENT_HDR_SIZE - remain;
     int written = conn_output(state->conn, entry->segment->data + offset, length);
     if (written <= 0)
       break;
+    
+    // Nếu cửa sổ không đủ thì cập nhật vị trí đã in và chờ đợi
+    // Loop sau để in tiếp
     entry->start_seq += written;
     state->ackno += written;
+    
+    // Output đến hết dữ liệu thì xoá node khỏi queue
     if (entry->start_seq == entry->end_seq) {
       ll_remove(state->recv_queue, node);
       free(entry->segment);
