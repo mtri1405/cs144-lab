@@ -60,6 +60,7 @@ struct ctcp_state
   bool fin_pending;
   uint32_t pending_fin_seq;
   bool fin_acked;
+  long last_peer_fin_ms;  // Lần gần nhất xử lý FIN của peer hoặc nhận lại đúng FIN đó.
 };
 
 static ctcp_state_t *state_list;
@@ -87,9 +88,15 @@ static void _segment_ntoh(ctcp_segment_t *segment)
   segment->window = ntohs(segment->window);
 }
 
-static bool _can_close(ctcp_state_t *s){
-  return (s->fin_received && s->fin_sent && s->fin_acked &&
-        ll_length(s->recv_queue) == 0 && ll_length(s->send_queue) == 0);
+static bool _can_close(ctcp_state_t *s, long now)
+{
+  if (!s->fin_received || !s->fin_sent || !s->fin_acked ||
+      ll_length(s->recv_queue) != 0 || ll_length(s->send_queue) != 0)
+    return false;
+
+  // Chờ qua các lần peer có thể gửi lại FIN, kể cả độ trễ giữa các tick timer.
+  long wait_ms = (MAX_RETRANSMIT + 1L) * ((long)s->cfg->rt_timeout + s->cfg->timer);
+  return now - s->last_peer_fin_ms >= wait_ms;
 }
 
 static uint16_t _recv_window_available(ctcp_state_t *state){
@@ -179,7 +186,6 @@ static int _segment_send(ctcp_state_t *state, uint32_t flags, const void *data, 
     entry->len = seg_len;
     entry->start_seq = state->seqno;
     entry->end_seq = state->seqno + consumed;
-    fprintf(stderr, "End_seq: %u\n", entry->end_seq);
     entry->rext_count = 0;
     entry->sent_time = current_time();
     ll_node_t *node = ll_add(state->send_queue, entry);
@@ -188,6 +194,17 @@ static int _segment_send(ctcp_state_t *state, uint32_t flags, const void *data, 
       free(entry);
       return -1;
     }
+
+    #ifdef DEBUG
+    fprintf(stderr,
+          "[SEND] base=%u seq=%u in_flight=%u "
+          "window=%u queue=%d\n",
+          state->send_base,
+          state->seqno,
+          state->seqno - state->send_base,
+          state->peer_window,
+          (int)ll_length(state->send_queue));
+    #endif
 
     if (conn_send(state->conn, seg, seg_len) == -1){
       perr("segment send fail");
@@ -225,12 +242,15 @@ static void _process_ack(ctcp_state_t *state, uint32_t ackno)
   if ((uint32_t)(ackno - state->send_base) > (uint32_t)(state->seqno - state->send_base))
     return;
 
+  #ifdef DEBUG
   fprintf(stderr,
         "[ACK] ack=%u base=%u seq=%u queue=%d\n",
         ackno,
         state->send_base,
         state->seqno,
         (int)ll_length(state->send_queue));
+  #endif
+
   // Duyệt danh sách các gói tin đã gửi chưa được ACK
   ll_node_t *node = ll_front(state->send_queue);
   while (node != NULL) {
@@ -255,7 +275,6 @@ static void _process_ack(ctcp_state_t *state, uint32_t ackno)
       size_t acknowledged = ackno - entry->start_seq;
       size_t payload = entry->len - SEGMENT_HDR_SIZE;
       // Chuyển phần dữ liệu chưa nhận về phía trước bộ nhớ
-      fprintf(stderr, "Du lieu chua nhan dc het o day ACK: %u, end_seq: %u\n",ackno, entry->end_seq);
       memmove(entry->segment->data, entry->segment->data + acknowledged,
               payload - acknowledged);
       entry->len -= acknowledged;
@@ -329,25 +348,11 @@ static void _handle_data(ctcp_state_t *state, ctcp_segment_t *segment, size_t da
   if (state->fin_received)
     return;
 
-  // Khi dữ liệu đến nhưng không đủ sẽ bị xử lý 1 phần trước, 
-  // phần còn lại sẽ xử lý ở gói tin gửi lần 2
   uint32_t start = segment->seqno;
   if (_seq_before(start, state->ackno)) {
-    uint32_t acknowledged = state->ackno - start;
-    if (acknowledged >= data_len)
-      return;
-    start = state->ackno;
-    data_len -= acknowledged;
-  }
-
-  // Kiểm tra xem gói tin có bị ngoài kích thước cửa sổ nhận không
-  uint32_t distance = start - state->ackno;
-  if (distance >= state->cfg->recv_window || data_len == 0)
     return;
-  
-  // Tính kích thước cửa sổ còn trống
-  size_t available = state->cfg->recv_window - distance;
-  uint32_t end = start + (data_len < available ? data_len : available);
+  }
+  uint32_t end = start + data_len;
 
   linked_list_t *queue = state->recv_queue;
   ll_node_t *node = ll_front(queue);
@@ -377,8 +382,14 @@ static void _handle_fin(ctcp_state_t *state, ctcp_segment_t *segment)
 {
   // FIN đứng ngay sau byte payload cuối cùng; FIN thuần có fin_seq bằng seqno.
   uint32_t fin_seq = segment->seqno + segment->len - SEGMENT_HDR_SIZE;
+  if (state->fin_received) {
+    // ctcp_receive sẽ gửi lại ACK hiện tại. Chỉ đúng FIN cũ mới gia hạn chờ.
+    if (fin_seq == state->pending_fin_seq)
+      state->last_peer_fin_ms = current_time();
+    return;
+  }
   // Chỉ ghi nhận FIN khi chưa xử lý EOF, fin_seq từ ackno trở đi và còn nằm trước mép phải.
-  if (!state->fin_received && !_seq_before(fin_seq, state->ackno) &&
+  if (!_seq_before(fin_seq, state->ackno) &&
       fin_seq - state->ackno < state->cfg->recv_window) {
     state->fin_pending = true;
     state->pending_fin_seq = fin_seq;
@@ -390,6 +401,7 @@ static void _handle_pending_fin(ctcp_state_t *state)
   if (state->fin_pending && state->pending_fin_seq == state->ackno) {
     state->fin_pending = false;
     state->fin_received = true;
+    state->last_peer_fin_ms = current_time();
     state->ackno++;
     conn_output(state->conn, NULL, 0);
   }
@@ -456,33 +468,27 @@ void ctcp_destroy(ctcp_state_t *state)
 void ctcp_read(ctcp_state_t *state)
 {
   char buf[MAX_SEG_DATA_SIZE];
-  while (!state->fin_sent) {
-    size_t available = _send_window_available(state);
-    if (available == 0)
-      return;
-    size_t length = available < sizeof(buf) ? available : sizeof(buf);
-    int n = conn_input(state->conn, buf, length);
-    fprintf(stderr,
-        "[SEND] base=%u seq=%u in_flight=%u "
-        "window=%u available=%zu input=%d queue=%d\n",
-        state->send_base,
-        state->seqno,
-        state->seqno - state->send_base,
-        state->peer_window,
-        available,
-        n,
-        (int)ll_length(state->send_queue));
-    if (n == 0)
-      return;
-    if (n < 0) {
-      if (_segment_send(state, FIN | ACK, NULL, 0) == 0)
-        state->fin_sent = true;
-      return;
-    }
-    if (_segment_send(state, ACK, buf, (size_t)n) < 0) {
-      perr("cannot send data segment");
-      return;
-    }
+  if (state->fin_sent)
+    return;
+  size_t available = _send_window_available(state);
+  if (available == 0)
+    return;
+  size_t length = available < sizeof(buf) ? available : sizeof(buf);
+  int n = conn_input(state->conn, buf, length);
+  // Nếu hiện tại không có bất kì kết nối nào thì không được ghi
+  
+  if (n == 0)
+    return;
+  if (n < 0)
+  {
+    if (_segment_send(state, FIN | ACK, NULL, 0) == 0)
+      state->fin_sent = true;
+    return;
+  }
+  if (_segment_send(state, ACK, buf, (size_t)n) < 0)
+  {
+    perr("cannot send data segment");
+    return;
   }
 }
 void ctcp_receive(ctcp_state_t *state, ctcp_segment_t *segment, size_t len)
@@ -521,13 +527,11 @@ void ctcp_receive(ctcp_state_t *state, ctcp_segment_t *segment, size_t len)
   free(segment);
 
   /* 3. Kiểm tra điều kiện đóng kết nối */
-  if (_can_close(state)) {
+  if (_can_close(state, current_time())) {
+    // perr("Close from receive");
     ctcp_destroy(state);
     return;
   }
-
-  /* 4. Có thể đã ACK xong, đọc tiếp input nếu có */
-  ctcp_read(state);
 }
 
 void ctcp_output(ctcp_state_t *state)
@@ -582,7 +586,8 @@ void ctcp_timer()
     ctcp_state_t *next_state = state->next; /* state có thể bị destroy */
 
     /* Output may finish asynchronously, after the last received ACK. */
-    if (_can_close(state)) {
+    if (_can_close(state, now)) {
+      // perr("Close from timer");
       ctcp_destroy(state);
       state = next_state;
       continue;
