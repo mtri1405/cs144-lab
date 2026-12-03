@@ -140,7 +140,8 @@ int main(int argc, char **argv)
         Debug("Requesting topology template %s\n", template);
     else
         Debug("Requesting topology %d\n", topo);
-
+    
+    printf("%ld\n", sizeof(sr_ethernet_hdr_t));
     /* connect to server and negotiate session */
     if(sr_connect_to_server(&sr,port,server) == -1)
     {

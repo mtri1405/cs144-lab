@@ -117,6 +117,7 @@ int sr_connect_to_server(struct sr_instance* sr,unsigned short port,
                 sizeof(sr->sr_addr)) < 0)
     {
         perror("connect(..):sr_client.c::sr_connect_to_server(..)");
+        printf("Failed to connect to server %s:%d\n",server,port);
         close(sr->sockfd);
         return -1;
     }

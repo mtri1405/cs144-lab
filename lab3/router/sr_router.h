@@ -16,6 +16,9 @@
 #include "sr_protocol.h"
 #include "sr_arpcache.h"
 
+#include <malloc.h>
+#include <string.h>
+
 /* we dont like this debug , but what to do for varargs ? */
 #ifdef _DEBUG_
 #define Debug(x, args...) printf(x, ## args)
@@ -33,6 +36,14 @@
 /* forward declare */
 struct sr_if;
 struct sr_rt;
+
+/*************************** my definitions **********************************/
+enum {FALSE = 0, TRUE};
+
+/*
+    Return 1 is it's a ARP packet or 0 if it's IP packet 
+*/
+uint16_t checkARPOrIP(uint8_t * packet);
 
 /* ----------------------------------------------------------------------------
  * struct sr_instance
@@ -73,5 +84,7 @@ void sr_add_interface(struct sr_instance* , const char* );
 void sr_set_ether_ip(struct sr_instance* , uint32_t );
 void sr_set_ether_addr(struct sr_instance* , const unsigned char* );
 void sr_print_if_list(struct sr_instance* );
+
+uint8_t checkDestIPAddr(struct sr_instance* sr, uint32_t ip_dst);
 
 #endif /* SR_ROUTER_H */
